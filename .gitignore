@@ -1,0 +1,31 @@
+# Binaries & build artifacts
+*.dll
+*.exe
+*.obj
+*.lib
+*.exp
+*.pdb
+*.ilk
+
+# Runtime logs & backups
+*.log
+*.bak
+backup_*/
+*.dmp
+
+# Game assets & saves (NEVER commit copyrighted files or user saves)
+*.sl2
+*.bdt
+*.bhd5
+*.fsb
+*.fev
+*.bik
+*.esd
+*.emevd
+*.params
+
+# OS / editor noise
+Thumbs.db
+.DS_Store
+.vs/
+*.user
