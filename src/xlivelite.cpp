@@ -215,6 +215,7 @@ struct PeerSlot {
     ULONGLONG   nodeId;
     char        name[16];        // sanitized [A-Za-z0-9_-]
     DWORD       lastSeenTick;
+    DWORD       lastLanTick;
     LONG        gen;
 };
 
@@ -395,7 +396,7 @@ static void xlp_peer_on_wan_beacon(const WanBeaconPlain &b) {
     bool needReplyPub = false;
     EnterCriticalSection(&g_peerCS);
     for (int i = 0; i < MAX_PEERS; i++) {
-        if (g_peers[i].active && g_peers[i].nodeId == b.nodeId) { slot = i; break; }
+        if (g_peers[i].active && (g_peers[i].nodeId == b.nodeId || (b.xuid != 0 && g_peers[i].xuid == b.xuid))) { slot = i; break; }
     }
     if (slot < 0) {
         for (int i = 0; i < MAX_PEERS; i++) {
@@ -411,7 +412,8 @@ static void xlp_peer_on_wan_beacon(const WanBeaconPlain &b) {
     }
     if (slot >= 0) {
         PeerSlot &p = g_peers[slot];
-        bool isNew = !p.active || p.nodeId != b.nodeId;
+        bool lanFresh = (p.active && p.route == ROUTE_LAN && p.lastLanTick != 0 && (now - p.lastLanTick) <= 8000u);
+        bool epChanged = !p.active || p.nodeId != b.nodeId || p.wanAddr.sin_addr.s_addr != b.pubIp || ntohs(p.wanAddr.sin_port) != b.pubPort;
         p.active = true;
         p.nodeId = b.nodeId;
         p.xuid = (b.xuid && b.xuid != g_myXuid) ? b.xuid : (g_myXuid ^ (0xA5A5A5ULL + (ULONGLONG)slot));
@@ -426,28 +428,33 @@ static void xlp_peer_on_wan_beacon(const WanBeaconPlain &b) {
         p.wanAddr.sin_port = htons(b.pubPort);
         p.wanLanIp.s_addr = b.lanIp;
         p.wanLocalPort = b.wanLocalPort;
-        if (p.route != ROUTE_LAN) {
+        p.lastSeenTick = now;
+        if (!lanFresh) {
+            bool routeChanged = (p.route != ROUTE_WAN);
+            p.route = ROUTE_WAN;
             p.virtualIna = xlp_make_virt_wan_ip(slot);
             p.ip = p.virtualIna;
-        }
-        if (isNew) {
-            p.wanPunched = false;
-            p.wanLastPunchTick = 0;
-            p.gen = ++g_peerGen;
+            if (epChanged || routeChanged) {
+                p.wanPunched = false;
+                p.wanLastPunchTick = 0;
+                p.gen = ++g_peerGen;
+                needReplyPub = true;
+            }
+        } else if (epChanged) {
             needReplyPub = true;
         }
-        p.lastSeenTick = now;
         xlp_sync_primary_peer_locked();
     }
     LeaveCriticalSection(&g_peerCS);
     if (slot >= 0 && needReplyPub) {
         IN_ADDR pa; pa.s_addr = b.pubIp; char ipS[16]; fmt_ip(pa, ipS);
-        logf("WAN beacon peer[%d] pub=%s:%u name=%s xuid=%llX (B2c-142)", slot, ipS, (unsigned)b.pubPort, b.name, b.xuid);
+        logf("WAN beacon peer[%d] pub=%s:%u name=%s xuid=%llX (B2c-144)", slot, ipS, (unsigned)b.pubPort, b.name, b.xuid);
         InterlockedExchange(&g_wanNeedPublish, 1);
     }
 }
 
 static void xlp_peer_on_wan_punch(ULONGLONG senderTagMatch, const sockaddr_in &from, bool isAck, IN_ADDR *outVirt, int *outIdx) {
+    (void)isAck;
     peer_cs_ensure();
     bool newlyPunched = false;
     int idx = -1;
@@ -456,15 +463,20 @@ static void xlp_peer_on_wan_punch(ULONGLONG senderTagMatch, const sockaddr_in &f
     EnterCriticalSection(&g_peerCS);
     for (int i = 0; i < MAX_PEERS; i++) {
         if (!g_peers[i].active) continue;
-        if ((WORD)(g_peers[i].nodeId & 0xFFFFu) == (WORD)senderTagMatch) {
+        bool tagMatch = ((WORD)(g_peers[i].nodeId & 0xFFFFu) == (WORD)senderTagMatch);
+        bool addrMatch = (g_peers[i].wanAddr.sin_addr.s_addr != 0 &&
+                          g_peers[i].wanAddr.sin_addr.s_addr == from.sin_addr.s_addr &&
+                          g_peers[i].wanAddr.sin_port == from.sin_port);
+        if (tagMatch || addrMatch) {
             idx = i;
+            bool lanFresh = (g_peers[i].route == ROUTE_LAN && g_peers[i].lastLanTick != 0 && (now - g_peers[i].lastLanTick) <= 8000u);
             g_peers[i].wanAddr = from;
             g_peers[i].lastSeenTick = now;
-            if (isAck && !g_peers[i].wanPunched) {
+            if (!g_peers[i].wanPunched) {
                 g_peers[i].wanPunched = true;
                 newlyPunched = true;
             }
-            if (g_peers[i].route != ROUTE_LAN && g_peers[i].wanPunched) {
+            if (!lanFresh && (newlyPunched || g_peers[i].route != ROUTE_WAN)) {
                 g_peers[i].route = ROUTE_WAN;
                 g_peers[i].virtualIna = xlp_make_virt_wan_ip(i);
                 g_peers[i].ip = g_peers[i].virtualIna;
@@ -480,17 +492,19 @@ static void xlp_peer_on_wan_punch(ULONGLONG senderTagMatch, const sockaddr_in &f
     if (outIdx) *outIdx = idx;
     if (newlyPunched && idx >= 0) {
         char ipS[16]; fmt_ip(from.sin_addr, ipS);
-        logf("WAN P2P hole-punch established! peer[%d]=%s:%u (B2c-142)", idx, ipS, (unsigned)ntohs(from.sin_port));
+        logf("WAN P2P hole-punch established! peer[%d]=%s:%u (B2c-144)", idx, ipS, (unsigned)ntohs(from.sin_port));
     }
 }
 
 static int xlp_wan_collect_targets(sockaddr_in outAddrs[MAX_PEERS], sockaddr_in outLanAddrs[MAX_PEERS],
                                    bool outPunched[MAX_PEERS], DWORD outLastPunch[MAX_PEERS], int outCountLimit) {
     peer_cs_ensure();
+    DWORD now = GetTickCount();
     int n = 0;
     EnterCriticalSection(&g_peerCS);
     for (int i = 0; i < MAX_PEERS && n < outCountLimit; i++) {
-        if (g_peers[i].active && g_peers[i].route != ROUTE_LAN && g_peers[i].wanAddr.sin_addr.s_addr != 0) {
+        bool lanFresh = (g_peers[i].route == ROUTE_LAN && g_peers[i].lastLanTick != 0 && (now - g_peers[i].lastLanTick) <= 8000u);
+        if (g_peers[i].active && !lanFresh && g_peers[i].wanAddr.sin_addr.s_addr != 0) {
             outAddrs[n] = g_peers[i].wanAddr;
             memset(&outLanAddrs[n], 0, sizeof(sockaddr_in));
             if (g_peers[i].wanLanIp.s_addr && g_peers[i].wanLocalPort) {
@@ -512,7 +526,8 @@ static void xlp_wan_mark_punch_sent(int targetOrd, DWORD nowTick) {
     int n = 0;
     EnterCriticalSection(&g_peerCS);
     for (int i = 0; i < MAX_PEERS; i++) {
-        if (g_peers[i].active && g_peers[i].route != ROUTE_LAN && g_peers[i].wanAddr.sin_addr.s_addr != 0) {
+        bool lanFresh = (g_peers[i].route == ROUTE_LAN && g_peers[i].lastLanTick != 0 && (nowTick - g_peers[i].lastLanTick) <= 8000u);
+        if (g_peers[i].active && !lanFresh && g_peers[i].wanAddr.sin_addr.s_addr != 0) {
             if (n == targetOrd) { g_peers[i].wanLastPunchTick = nowTick; break; }
             n++;
         }
@@ -1522,7 +1537,7 @@ static DWORD WINAPI xlan_thread_proc(LPVOID) {
 
             EnterCriticalSection(&g_peerCS);
             for (int i = 0; i < MAX_PEERS; i++) {
-                if (g_peers[i].active && g_peers[i].nodeId == rx.nodeId) { idx = i; break; }
+                if (g_peers[i].active && (g_peers[i].nodeId == rx.nodeId || (effXuid != 0 && g_peers[i].xuid == effXuid))) { idx = i; break; }
             }
             if (idx < 0) {
                 for (int i = 0; i < MAX_PEERS; i++) {
@@ -1548,6 +1563,7 @@ static DWORD WINAPI xlan_thread_proc(LPVOID) {
                 bool idChanged = (p.xuid != effXuid) || (strncmp(p.name, effName, 16) != 0);
                 bool restarted = (p.nodeId != 0 && p.nodeId != rx.nodeId);
                 p.lastSeenTick = rxTick;
+                p.lastLanTick = rxTick;
                 p.discPort = ntohs(from.sin_port);
                 if (isNew || epChanged || idChanged || restarted) {
                     p.active = true;
@@ -2480,6 +2496,21 @@ struct SignTrack {
 };
 static SignTrack g_signs[8];
 static DWORD g_lastSummonCallTick = 0;
+// B2c-144: persistent dedupe ring preventing zombie re-summon across XSessionDelete resets
+static DWORD g_summonedPairs[16][2];
+static int   g_summonedPairsN = 0;
+static bool sign_pair_already_summoned(DWORD p0, DWORD p1) {
+    for (int i = 0; i < 16; i++) {
+        if (g_summonedPairs[i][0] == p0 && g_summonedPairs[i][1] == p1 && (p0 != 0 || p1 != 0)) return true;
+    }
+    return false;
+}
+static void sign_pair_mark_summoned(DWORD p0, DWORD p1) {
+    if (sign_pair_already_summoned(p0, p1)) return;
+    int idx = g_summonedPairsN++ & 15;
+    g_summonedPairs[idx][0] = p0;
+    g_summonedPairs[idx][1] = p1;
+}
 
 static void rt_init_defaults() {
     static bool s_inited = false;
@@ -3067,6 +3098,14 @@ static bool sos_entry_is_live(DWORD entry, DWORD expectPair0, DWORD expectPair1)
 }
 // B2c-135: register a verified type0 sign snapshot once per pair (shared by existing-wrap and fallback-seed paths).
 static void register_sign_obj(DWORD entry, DWORD wrap, DWORD obj) {
+    if (sign_pair_already_summoned(g_ackPair0, g_ackPair1)) {
+        static DWORD s_skipP0 = 0xFFFFFFFF, s_skipP1 = 0xFFFFFFFF;
+        if (s_skipP0 != g_ackPair0 || s_skipP1 != g_ackPair1) {
+            s_skipP0 = g_ackPair0; s_skipP1 = g_ackPair1;
+            logf("SIGN-REGISTER skip already-summoned pair=%08X/%08X (B2c-144)", g_ackPair0, g_ackPair1);
+        }
+        return;
+    }
     int si = sign_track_find_or_alloc(g_ackPair0, g_ackPair1);
     if (g_signs[si].regDone) return;
     DWORD netmgr = 0, mgrReq = 0, objTy = 0xFF;
@@ -3284,6 +3323,7 @@ static void peer_summon_request_check() {
     for (int i = 0; i < 8; i++) {
         SignTrack &st = g_signs[i];
         if (!st.used || !st.regDone || st.summonDone) continue;
+        if (sign_pair_already_summoned(st.pair0, st.pair1)) { st.summonDone = true; continue; }
         if (!st.copyObj || !st.copyMgr) continue;
         DWORD ty = 0xFF, fl = 0;
         if (!diag_rd32(st.copyObj + 0x22, &ty) || !diag_rd32(st.copyObj + 0x23, &fl)) continue;
@@ -3325,6 +3365,7 @@ static void peer_summon_request_check() {
         g_summonPair0 = st.pair0;
         g_summonPair1 = st.pair1;
         g_lastSummonCallTick = now;
+        sign_pair_mark_summoned(st.pair0, st.pair1);
         InterlockedExchange(&g_sessSentOnce, 0);
         InterlockedExchange(&g_sessAccepted, 0);
         summon_ddc1e0_call(st.copyObj, mgr);
@@ -10251,7 +10292,7 @@ static void ensure_init() {
         fmt_ip(snap.localLanIp, localStr);
         if (snap.peerIp.s_addr) fmt_ip(snap.peerIp, peerStr); else strcpy(peerStr, "auto");
         fmt_ip(g_listenIp, listenStr);
-        logf("init: user=%s xuid=%llX online=%d slot=%d listenIP=%s localIP=%s listenPort=%u peerIP=%s peerPort=%u autoDiscover=%d room=%s wan=%d voice=%d fourP=%d nonce=%llX diagHooks=%d verboseLog=%d (B2c-143)",
+        logf("init: user=%s xuid=%llX online=%d slot=%d listenIP=%s localIP=%s listenPort=%u peerIP=%s peerPort=%u autoDiscover=%d room=%s wan=%d voice=%d fourP=%d nonce=%llX diagHooks=%d verboseLog=%d (B2c-144)",
              g_myName, g_myXuid, g_online, g_portSlot, listenStr, localStr, (unsigned)g_listenPort,
              peerStr, (unsigned)snap.peerPort, (int)g_autoDiscover, g_roomCode[0] ? g_roomCode : "(default)",
              (int)g_wanEnabled, (int)g_voiceEnabled, (int)g_coopFourPlayer, g_nonce, (int)g_diagHooks, (int)g_verboseLog);
@@ -10403,14 +10444,14 @@ __declspec(dllexport) int WINAPI XSocketClose(SOCKET s) {
     unsigned closedRole = sockmap_port(s);
     DWORD retAddr = (DWORD)_ReturnAddress();
     { static volatile LONG n = 0; if (InterlockedIncrement(&n) <= 50) logf("XSocketClose sock=%u role=%u ret=%08X", (unsigned)s, closedRole, (unsigned)retAddr); }
-    if (closedRole == 6004 || retAddr == 0x00B2B290) {
+    if (closedRole == 6004) {
         for (int i = 0; i < MAX_PEERS; i++) {
             InterlockedExchange((volatile LONG *)&g_rt[i].connectEntry, 0);
             InterlockedExchange(&g_rt[i].connectDone, 0);
         }
         InterlockedExchange((volatile LONG *)&g_connectEntry, 0);
         InterlockedExchange(&g_connectDone, 0);
-        logf("SHUTDOWN-UNARM cleared managed connectEntry on XSocketClose role=%u ret=%08X (B2c-143)", closedRole, (unsigned)retAddr);
+        logf("SHUTDOWN-UNARM cleared managed connectEntry on XSocketClose role=%u ret=%08X (B2c-144)", closedRole, (unsigned)retAddr);
     }
     sockmap_remove(s);
     wan_sockq_remove(s);
@@ -10599,7 +10640,9 @@ __declspec(dllexport) int WINAPI XSocketSendTo(SOCKET s, const char *buf, int le
                 }
             }
         }
-        if (matchIdx >= 0 && ts.peers[matchIdx].route == ROUTE_WAN && ts.peers[matchIdx].wanAddr.sin_addr.s_addr != 0) {
+        if (matchIdx >= 0 && ts.peers[matchIdx].wanAddr.sin_addr.s_addr != 0 &&
+            (ts.peers[matchIdx].route == ROUTE_WAN ||
+             (ts.peers[matchIdx].route == ROUTE_NONE && (ntohl(ts.peers[matchIdx].virtualIna.s_addr) >> 16) == 0x0AFA))) {
             unsigned dstChan = destPort;
             if (destPort >= 3074 && destPort <= 3077) dstChan = 10011;
             else if (destPort >= 3078 && destPort <= 3081) dstChan = 6004;
