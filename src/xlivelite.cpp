@@ -10292,7 +10292,7 @@ static void ensure_init() {
         fmt_ip(snap.localLanIp, localStr);
         if (snap.peerIp.s_addr) fmt_ip(snap.peerIp, peerStr); else strcpy(peerStr, "auto");
         fmt_ip(g_listenIp, listenStr);
-        logf("init: user=%s xuid=%llX online=%d slot=%d listenIP=%s localIP=%s listenPort=%u peerIP=%s peerPort=%u autoDiscover=%d room=%s wan=%d voice=%d fourP=%d nonce=%llX diagHooks=%d verboseLog=%d (B2c-144)",
+        logf("init: user=%s xuid=%llX online=%d slot=%d listenIP=%s localIP=%s listenPort=%u peerIP=%s peerPort=%u autoDiscover=%d room=%s wan=%d voice=%d fourP=%d nonce=%llX diagHooks=%d verboseLog=%d (B2c-145)",
              g_myName, g_myXuid, g_online, g_portSlot, listenStr, localStr, (unsigned)g_listenPort,
              peerStr, (unsigned)snap.peerPort, (int)g_autoDiscover, g_roomCode[0] ? g_roomCode : "(default)",
              (int)g_wanEnabled, (int)g_voiceEnabled, (int)g_coopFourPlayer, g_nonce, (int)g_diagHooks, (int)g_verboseLog);
