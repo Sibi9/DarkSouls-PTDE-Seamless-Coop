@@ -6,6 +6,16 @@ A 100% free, zero-server-cost, open-source seamless co-op `xlive.dll` replacemen
 
 ---
 
+## التحميل الجاهز (بدون Visual Studio) / Pre-Built Download (No Build Tools Required)
+
+إذا كنت تريد **التشغيل مباشرةً دون تثبيت Visual Studio أو أدوات البناء**، حمّل النسخة المبنية الجاهزة من صفحة Releases:
+
+- **التحميل المباشر:** https://github.com/Sibi9/DarkSouls-PTDE-Seamless-Coop/releases/latest
+- **لا يحتاج أي متطلبات إضافية:** `xlive.dll` مبني بـ `/MT` (ساكن)، و`DarkSoulsCoop.exe` يعتمد على `.NET Framework 4.x` المدمج في Windows.
+- فك ضغط `DarkSouls-PTDE-Seamless-Coop-B2c143.zip` بجانب `DARKSOULS.exe` وشغّل `DarkSoulsCoop.exe`.
+
+---
+
 ## المميزات الرئيسية / Key Features
 
 - **تعاون حتى 4 لاعبين (1 مضيف + 3 ضيوف):** استدعاء سريع تلقائي، إزالة التوهّج الأبيض، إزالة حواجز الضباب التعاونية، السماح بقارورة إستوس للضيف، إلغاء طرد الضيف بعد هزيمة البوس، والسماح للضيف بالجلوس على النار مع مزامنة جلوس الجميع قبل تفعيلها.
