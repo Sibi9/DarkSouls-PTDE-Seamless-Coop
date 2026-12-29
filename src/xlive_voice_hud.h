@@ -134,7 +134,7 @@ static void voice_analyze_frame(const short pcm[320], float *rmsOut, float bands
         xw[n] = v * g_hannWin[n];
     }
     *rmsOut = sqrtf(sumSq / 320.0f);
-    const float gain[8] = { 12.f, 14.f, 16.f, 18.f, 22.f, 26.f, 30.f, 34.f };
+    const float gain[8] = { 70.f, 85.f, 100.f, 115.f, 135.f, 160.f, 185.f, 210.f };
     const float denom = logf(1.0f + 4.5f);
     for (int b = 0; b < 8; b++) {
         float c = g_goertzelCoeff[b], s1 = 0.0f, s2 = 0.0f;
@@ -149,7 +149,7 @@ static void voice_analyze_frame(const short pcm[320], float *rmsOut, float bands
         float v = logf(1.0f + mag * gain[b]) / denom;
         if (v < 0.0f) v = 0.0f;
         if (v > 1.0f) v = 1.0f;
-        bandsOut[b] = v;
+        bandsOut[b] = powf(v, 0.65f);
     }
 }
 
@@ -169,7 +169,7 @@ struct VoiceSpeakerHud {
     DWORD     lastFrameTick;
     int       presetIdx;  // 0..3 unique built-in crest
     bool      hasCustom;
-    BYTE      customBgra[64 * 64 * 4]; // A8R8G8B8 premasked
+    BYTE      customBgra[128 * 128 * 4]; // A8R8G8B8 premasked (128x128 high-res)
     bool      texDirty;
     IDirect3DTexture9 *tex;
 };
@@ -220,85 +220,149 @@ static void voice_cs_ensure() {
 }
 
 // ---------------------------------------------------------------------------
-// Avatar Generation (4 Distinct Procedural Dark Souls Crests + GDI+ PNG Loader)
+// Avatar Generation (4 Crisp Anti-Aliased 128x128 GDI+ Dark Souls Medallions)
 // ---------------------------------------------------------------------------
-static void voice_apply_circle_mask(BYTE bgra[64 * 64 * 4]) {
-    for (int y = 0; y < 64; y++) {
-        for (int x = 0; x < 64; x++) {
-            float dx = (float)x - 31.5f;
-            float dy = (float)y - 31.5f;
+static void voice_apply_circle_mask(BYTE bgra[128 * 128 * 4]) {
+    for (int y = 0; y < 128; y++) {
+        for (int x = 0; x < 128; x++) {
+            float dx = (float)x - 63.5f;
+            float dy = (float)y - 63.5f;
             float dist = sqrtf(dx * dx + dy * dy);
-            float m = (30.5f - dist) / 1.5f;
+            float m = (62.0f - dist) / 2.0f;
             if (m < 0.0f) m = 0.0f;
             if (m > 1.0f) m = 1.0f;
-            BYTE *p = bgra + (y * 64 + x) * 4;
+            BYTE *p = bgra + (y * 128 + x) * 4;
             p[3] = (BYTE)(p[3] * m);
         }
     }
 }
 
-static void voice_gen_crest(int preset, BYTE bgra[64 * 64 * 4]) {
-    // 0: Sunlight Medallion (Gold), 1: Elite Knight Helm (Steel Blue),
-    // 2: Darksign Ember (Fiery Orange), 3: Darkmoon Crest (Silver Cyan)
-    const BYTE bg[4][3]  = { {20,28,48}, {36,28,24}, {18,16,20}, {40,26,20} };
-    const BYTE fg[4][3]  = { {55,195,245}, {210,190,165}, {40,115,255}, {235,215,170} };
-    const BYTE ac[4][3]  = { {110,230,255}, {140,165,205}, {95,185,255}, {245,235,210} };
-    int p = preset & 3;
-    for (int y = 0; y < 64; y++) {
-        for (int x = 0; x < 64; x++) {
-            float fx = ((float)x - 31.5f) / 31.5f;
-            float fy = ((float)y - 31.5f) / 31.5f;
-            float r = sqrtf(fx * fx + fy * fy);
-            float ang = atan2f(fy, fx);
-            float br = bg[p][2], bgg = bg[p][1], bb = bg[p][0];
-            float shade = 1.0f - r * 0.45f;
-            if (shade < 0.25f) shade = 0.25f;
-            float R = br * shade, G = bgg * shade, B = bb * shade;
+static void voice_gen_crest(int preset, BYTE bgra[128 * 128 * 4]) {
+    // 0: Golden Sun Crest, 1: Silver Knight Helm, 2: Glowing Bonfire Flame, 3: Darkmoon Crescent
+    memset(bgra, 0, 128 * 128 * 4);
+    Gdiplus::GdiplusStartupInput gsi;
+    ULONG_PTR tok = 0;
+    if (Gdiplus::GdiplusStartup(&tok, &gsi, NULL) != Gdiplus::Ok) return;
+    {
+        Gdiplus::Bitmap bmp(128, 128, PixelFormat32bppARGB);
+        Gdiplus::Graphics g(&bmp);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.Clear(Gdiplus::Color(0, 0, 0, 0));
 
-            float mix = 0.0f;
-            if (p == 0) {
-                // Sunlight Medallion: central disc + 12 wavy sun rays
-                float ray = 0.55f + 0.26f * cosf(ang * 8.0f + sinf(r * 9.0f));
-                if (r < 0.34f || (r < ray && fabs(sinf(ang * 4.0f)) > 0.22f)) mix = 1.0f;
-                if (r < 0.20f) mix = 0.85f;
-            } else if (p == 1) {
-                // Elite Knight Helm silhouette + visor slit + plume
-                bool helm = (r < 0.62f && fy < 0.65f && fabs(fx) < 0.48f - fy * 0.08f);
-                bool visor = (fabs(fy + 0.04f) < 0.07f && fabs(fx) < 0.34f);
-                bool slit  = (fabs(fx) < 0.055f && fy > -0.10f && fy < 0.42f);
-                if (helm) mix = 0.92f;
-                if (visor || slit) mix = 0.15f;
-            } else if (p == 2) {
-                // Darksign: glowing ember ring around obsidian core
-                float d = (float)fabs(r - 0.48f);
-                if (d < 0.12f) mix = 1.0f - d / 0.12f;
-                if (fy < -0.25f && fabs(fx) < 0.28f && r < 0.78f) mix = (mix > 0.6f) ? mix : 0.65f;
-            } else {
-                // Darkmoon Silver Crest: crescent moon + thin vertical blade
-                float dOuter = sqrtf((fx + 0.05f)*(fx + 0.05f) + fy*fy);
-                float dInner = sqrtf((fx - 0.18f)*(fx - 0.18f) + fy*fy);
-                if (dOuter < 0.56f && dInner > 0.42f) mix = 1.0f;
-                if (fabs(fx) < 0.05f && fabs(fy) < 0.66f) mix = 0.95f;
+        int p = preset & 3;
+        Gdiplus::Color cCenter[4] = {
+            Gdiplus::Color(255, 68, 52, 24),
+            Gdiplus::Color(255, 42, 54, 72),
+            Gdiplus::Color(255, 78, 34, 20),
+            Gdiplus::Color(255, 36, 42, 74)
+        };
+        Gdiplus::Color cEdge[4] = {
+            Gdiplus::Color(255, 18, 14, 10),
+            Gdiplus::Color(255, 12, 16, 22),
+            Gdiplus::Color(255, 16, 10, 10),
+            Gdiplus::Color(255, 10, 12, 24)
+        };
+        Gdiplus::Color cFg[4] = {
+            Gdiplus::Color(255, 246, 206, 92),
+            Gdiplus::Color(255, 214, 226, 242),
+            Gdiplus::Color(255, 255, 146, 48),
+            Gdiplus::Color(255, 224, 232, 255)
+        };
+        Gdiplus::Color cAc[4] = {
+            Gdiplus::Color(255, 255, 242, 182),
+            Gdiplus::Color(255, 130, 152, 184),
+            Gdiplus::Color(255, 255, 230, 130),
+            Gdiplus::Color(255, 140, 175, 245)
+        };
+
+        Gdiplus::GraphicsPath bgPath;
+        bgPath.AddEllipse(2, 2, 124, 124);
+        Gdiplus::PathGradientBrush pgb(&bgPath);
+        pgb.SetCenterColor(cCenter[p]);
+        INT cnt = 1;
+        pgb.SetSurroundColors(&cEdge[p], &cnt);
+        g.FillPath(&pgb, &bgPath);
+
+        Gdiplus::Pen rimPen(Gdiplus::Color(190, cFg[p].GetR(), cFg[p].GetG(), cFg[p].GetB()), 3.0f);
+        g.DrawEllipse(&rimPen, 8.0f, 8.0f, 112.0f, 112.0f);
+
+        Gdiplus::SolidBrush fgBrush(cFg[p]);
+        Gdiplus::SolidBrush acBrush(cAc[p]);
+        Gdiplus::Pen fgPen(cFg[p], 4.5f);
+        fgPen.SetStartCap(Gdiplus::LineCapRound);
+        fgPen.SetEndCap(Gdiplus::LineCapRound);
+
+        if (p == 0) {
+            // Golden Sun Crest: 8 crisp tapered rays + central glowing disc
+            const float kPi = 3.14159265f;
+            for (int i = 0; i < 8; i++) {
+                float a = (float)i * (kPi * 0.25f);
+                Gdiplus::PointF tri[3] = {
+                    Gdiplus::PointF(64.0f + cosf(a) * 48.0f, 64.0f + sinf(a) * 48.0f),
+                    Gdiplus::PointF(64.0f + cosf(a - 0.16f) * 20.0f, 64.0f + sinf(a - 0.16f) * 20.0f),
+                    Gdiplus::PointF(64.0f + cosf(a + 0.16f) * 20.0f, 64.0f + sinf(a + 0.16f) * 20.0f)
+                };
+                g.FillPolygon(&fgBrush, tri, 3);
             }
-            if (mix > 0.0f) {
-                R = R * (1.0f - mix) + (fg[p][2] * (0.7f + 0.3f * (1.0f - r))) * mix;
-                G = G * (1.0f - mix) + (fg[p][1] * (0.7f + 0.3f * (1.0f - r))) * mix;
-                B = B * (1.0f - mix) + (fg[p][0] * (0.7f + 0.3f * (1.0f - r))) * mix;
-                if (r < 0.22f && p != 1) {
-                    R = (R + ac[p][2]) * 0.5f; G = (G + ac[p][1]) * 0.5f; B = (B + ac[p][0]) * 0.5f;
-                }
+            g.FillEllipse(&fgBrush, 42.0f, 42.0f, 44.0f, 44.0f);
+            g.FillEllipse(&acBrush, 49.0f, 49.0f, 30.0f, 30.0f);
+        } else if (p == 1) {
+            // Silver Knight Helm silhouette + visor T-slit
+            Gdiplus::GraphicsPath helm;
+            Gdiplus::PointF pts[7] = {
+                Gdiplus::PointF(64, 24), Gdiplus::PointF(92, 42), Gdiplus::PointF(94, 76),
+                Gdiplus::PointF(64, 102), Gdiplus::PointF(34, 76), Gdiplus::PointF(36, 42), Gdiplus::PointF(64, 24)
+            };
+            helm.AddClosedCurve(pts, 6, 0.35f);
+            g.FillPath(&fgBrush, &helm);
+            Gdiplus::SolidBrush dark(Gdiplus::Color(235, 16, 20, 28));
+            g.FillRectangle(&dark, 42.0f, 54.0f, 44.0f, 8.0f);
+            g.FillRectangle(&dark, 60.0f, 54.0f, 8.0f, 36.0f);
+            Gdiplus::Pen hiPen(cAc[p], 2.5f);
+            g.DrawLine(&hiPen, 64.0f, 28.0f, 64.0f, 50.0f);
+        } else if (p == 2) {
+            // Glowing Bonfire Flame + coiled sword blade
+            Gdiplus::GraphicsPath fl;
+            fl.AddBezier(64.0f, 24.0f, 46.0f, 48.0f, 32.0f, 66.0f, 46.0f, 90.0f);
+            fl.AddBezier(46.0f, 90.0f, 56.0f, 102.0f, 72.0f, 102.0f, 82.0f, 90.0f);
+            fl.AddBezier(82.0f, 90.0f, 96.0f, 66.0f, 82.0f, 48.0f, 64.0f, 24.0f);
+            g.FillPath(&fgBrush, &fl);
+            Gdiplus::GraphicsPath core;
+            core.AddBezier(64.0f, 48.0f, 54.0f, 64.0f, 48.0f, 76.0f, 56.0f, 89.0f);
+            core.AddBezier(56.0f, 89.0f, 62.0f, 96.0f, 66.0f, 96.0f, 72.0f, 89.0f);
+            core.AddBezier(72.0f, 89.0f, 80.0f, 76.0f, 74.0f, 64.0f, 64.0f, 48.0f);
+            g.FillPath(&acBrush, &core);
+            Gdiplus::Pen swordPen(Gdiplus::Color(220, 42, 24, 18), 4.0f);
+            g.DrawLine(&swordPen, 64.0f, 20.0f, 64.0f, 102.0f);
+            g.DrawLine(&swordPen, 52.0f, 36.0f, 76.0f, 36.0f);
+        } else {
+            // Darkmoon Crescent + thin silver blade
+            Gdiplus::GraphicsPath moon;
+            moon.AddEllipse(32.0f, 28.0f, 68.0f, 68.0f);
+            Gdiplus::Region reg(&moon);
+            Gdiplus::GraphicsPath cut;
+            cut.AddEllipse(50.0f, 24.0f, 60.0f, 60.0f);
+            reg.Exclude(&cut);
+            g.FillRegion(&fgBrush, &reg);
+            g.DrawLine(&fgPen, 64.0f, 24.0f, 64.0f, 102.0f);
+            g.DrawLine(&fgPen, 50.0f, 78.0f, 78.0f, 78.0f);
+            g.FillEllipse(&acBrush, 59.0f, 19.0f, 10.0f, 10.0f);
+        }
+
+        Gdiplus::BitmapData bd;
+        Gdiplus::Rect rc(0, 0, 128, 128);
+        if (bmp.LockBits(&rc, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &bd) == Gdiplus::Ok) {
+            for (int y = 0; y < 128; y++) {
+                memcpy(bgra + y * 128 * 4, (BYTE *)bd.Scan0 + y * bd.Stride, 128 * 4);
             }
-            BYTE *dst = bgra + (y * 64 + x) * 4;
-            dst[0] = (BYTE)((B > 255) ? 255 : (B < 0 ? 0 : B));
-            dst[1] = (BYTE)((G > 255) ? 255 : (G < 0 ? 0 : G));
-            dst[2] = (BYTE)((R > 255) ? 255 : (R < 0 ? 0 : R));
-            dst[3] = 255;
+            bmp.UnlockBits(&bd);
         }
     }
+    Gdiplus::GdiplusShutdown(tok);
     voice_apply_circle_mask(bgra);
 }
 
-static bool voice_decode_image_bytes_to_bgra64(const BYTE *imgBytes, DWORD imgLen, BYTE outBgra[64 * 64 * 4]) {
+static bool voice_decode_image_bytes_to_bgra128(const BYTE *imgBytes, DWORD imgLen, BYTE outBgra[128 * 128 * 4]) {
     HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, imgLen);
     if (!hMem) return false;
     void *ptr = GlobalLock(hMem);
@@ -315,15 +379,15 @@ static bool voice_decode_image_bytes_to_bgra64(const BYTE *imgBytes, DWORD imgLe
             if (sw > 0 && sh > 0) {
                 UINT side = (sw < sh) ? sw : sh;
                 UINT sx = (sw - side) / 2, sy = (sh - side) / 2;
-                Gdiplus::Bitmap dst(64, 64, PixelFormat32bppARGB);
+                Gdiplus::Bitmap dst(128, 128, PixelFormat32bppARGB);
                 Gdiplus::Graphics g(&dst);
                 g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-                g.DrawImage(&src, Gdiplus::Rect(0, 0, 64, 64), (INT)sx, (INT)sy, (INT)side, (INT)side, Gdiplus::UnitPixel);
+                g.DrawImage(&src, Gdiplus::Rect(0, 0, 128, 128), (INT)sx, (INT)sy, (INT)side, (INT)side, Gdiplus::UnitPixel);
                 Gdiplus::BitmapData bd;
-                Gdiplus::Rect rc(0, 0, 64, 64);
+                Gdiplus::Rect rc(0, 0, 128, 128);
                 if (dst.LockBits(&rc, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &bd) == Gdiplus::Ok) {
-                    for (int y = 0; y < 64; y++) {
-                        memcpy(outBgra + y * 64 * 4, (BYTE *)bd.Scan0 + y * bd.Stride, 64 * 4);
+                    for (int y = 0; y < 128; y++) {
+                        memcpy(outBgra + y * 128 * 4, (BYTE *)bd.Scan0 + y * bd.Stride, 128 * 4);
                     }
                     dst.UnlockBits(&bd);
                     voice_apply_circle_mask(outBgra);
@@ -360,8 +424,8 @@ static bool voice_load_local_custom_avatar(const char *dllDirPath) {
     if (Gdiplus::GdiplusStartup(&tok, &gsi, NULL) != Gdiplus::Ok) { free(raw); return false; }
 
     bool ok = false;
-    BYTE bgra[64 * 64 * 4];
-    if (voice_decode_image_bytes_to_bgra64(raw, sz, bgra)) {
+    BYTE bgra[128 * 128 * 4];
+    if (voice_decode_image_bytes_to_bgra128(raw, sz, bgra)) {
         // Re-encode 64x64 PNG for compact UDP transfer to peers
         CLSID pngClsid;
         UINT num = 0, csz = 0;
@@ -376,7 +440,11 @@ static bool voice_load_local_custom_avatar(const char *dllDirPath) {
         if (info) free(info);
 
         if (gotClsid) {
-            Gdiplus::Bitmap bmp64(64, 64, 64 * 4, PixelFormat32bppARGB, bgra);
+            Gdiplus::Bitmap bmp128(128, 128, 128 * 4, PixelFormat32bppARGB, bgra);
+            Gdiplus::Bitmap bmp64(64, 64, PixelFormat32bppARGB);
+            Gdiplus::Graphics gs(&bmp64);
+            gs.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+            gs.DrawImage(&bmp128, 0, 0, 64, 64);
             IStream *outStm = NULL;
             if (CreateStreamOnHGlobal(NULL, TRUE, &outStm) == S_OK && outStm) {
                 if (bmp64.Save(outStm, &pngClsid, NULL) == Gdiplus::Ok) {
@@ -466,22 +534,45 @@ static void voice_on_raw_packet(const BYTE *data, int len, IN_ADDR fromVirt) {
     if (type == 1 && len >= (int)sizeof(VoiceAudioPkt)) {
         const VoiceAudioPkt *p = (const VoiceAudioPkt *)data;
         if (p->senderXuid == 0 || p->senderXuid == g_myXuid) return;
+        static volatile LONG s_rxLogged = 0;
+        if (InterlockedIncrement(&s_rxLogged) <= 3)
+            logf("VOICE RX audio xuid=%llX seq=%u (B2c-145)", p->senderXuid, (unsigned)p->seq);
         short pcm[320];
         ima_decode_320(p->adpcmData, p->adpcmPred, p->adpcmIdx, pcm);
+        DWORD now = GetTickCount();
         voice_cs_ensure();
         EnterCriticalSection(&g_voiceCS);
         voice_find_or_alloc_spk(p->senderXuid);
         int ji = -1;
         for (int i = 0; i < 3; i++) if (g_jit[i].active && g_jit[i].xuid == p->senderXuid) { ji = i; break; }
-        if (ji < 0) for (int i = 0; i < 3; i++) if (!g_jit[i].active) { ji = i; g_jit[i].active = true; g_jit[i].xuid = p->senderXuid; g_jit[i].playSeq = p->seq; g_jit[i].headSeq = p->seq; g_jit[i].buffered = 0; memset(g_jit[i].present, 0, sizeof(g_jit[i].present)); break; }
+        if (ji < 0) for (int i = 0; i < 3; i++) if (!g_jit[i].active) {
+            ji = i;
+            g_jit[i].active = true;
+            g_jit[i].xuid = p->senderXuid;
+            g_jit[i].playSeq = p->seq;
+            g_jit[i].headSeq = p->seq;
+            g_jit[i].buffered = 0;
+            g_jit[i].lastRxTick = 0;
+            memset(g_jit[i].present, 0, sizeof(g_jit[i].present));
+            break;
+        }
         if (ji >= 0) {
+            if (g_jit[ji].lastRxTick == 0 || (now - g_jit[ji].lastRxTick) > 200u) {
+                g_jit[ji].playSeq = p->seq;
+                g_jit[ji].headSeq = p->seq;
+                g_jit[ji].buffered = 0;
+                memset(g_jit[ji].present, 0, sizeof(g_jit[ji].present));
+            }
             int slot = p->seq % 10;
+            if (!g_jit[ji].present[slot]) {
+                if (g_jit[ji].buffered < 10) g_jit[ji].buffered++;
+            }
             memcpy(g_jit[ji].frames[slot], pcm, sizeof(pcm));
             g_jit[ji].present[slot] = true;
             g_jit[ji].headSeq = p->seq;
-            g_jit[ji].lastRxTick = GetTickCount();
-            if (g_jit[ji].buffered < 10) g_jit[ji].buffered++;
-            if ((short)(p->seq - g_jit[ji].playSeq) > 6) g_jit[ji].playSeq = (WORD)(p->seq - 2);
+            g_jit[ji].lastRxTick = now;
+            short diff = (short)(p->seq - g_jit[ji].playSeq);
+            if (diff > 4 || diff < -4) g_jit[ji].playSeq = p->seq;
         }
         LeaveCriticalSection(&g_voiceCS);
     } else if (type == 2 && len >= (int)sizeof(VoiceAvatarChunkPkt)) {
@@ -514,8 +605,8 @@ static void voice_on_raw_packet(const BYTE *data, int len, IN_ADDR fromVirt) {
                 LeaveCriticalSection(&g_voiceCS);
                 Gdiplus::GdiplusStartupInput gsi; ULONG_PTR tok = 0;
                 if (Gdiplus::GdiplusStartup(&tok, &gsi, NULL) == Gdiplus::Ok) {
-                    BYTE bgra[64 * 64 * 4];
-                    if (voice_decode_image_bytes_to_bgra64(copyPng, sz, bgra)) {
+                    BYTE bgra[128 * 128 * 4];
+                    if (voice_decode_image_bytes_to_bgra128(copyPng, sz, bgra)) {
                         EnterCriticalSection(&g_voiceCS);
                         int si = voice_find_or_alloc_spk(p->senderXuid);
                         if (si >= 1) {
@@ -553,6 +644,35 @@ static void voice_fill_16k_fmt(WAVEFORMATEX *wfx) {
     wfx->nAvgBytesPerSec = 32000;
 }
 
+static void voice_log_device_name(const char *roleTag, IMMDevice *dev) {
+    if (!dev) return;
+    IPropertyStore *ps = NULL;
+    if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &ps)) && ps) {
+        static const PROPERTYKEY kFriendlyName = {
+            { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 14
+        };
+        PROPVARIANT pv;
+        PropVariantInit(&pv);
+        if (SUCCEEDED(ps->GetValue(kFriendlyName, &pv)) && pv.vt == VT_LPWSTR && pv.pwszVal) {
+            char nameA[160] = {0};
+            WideCharToMultiByte(CP_UTF8, 0, pv.pwszVal, -1, nameA, sizeof(nameA) - 1, NULL, NULL);
+            logf("VOICE %s device=%s (B2c-145)", roleTag, nameA);
+        }
+        PropVariantClear(&pv);
+        ps->Release();
+    }
+}
+
+static void voice_drain_udp_sock() {
+    if (g_voiceSock == INVALID_SOCKET) return;
+    for (int k = 0; k < 32; k++) {
+        BYTE rx[256]; sockaddr_in fr; int fl = sizeof(fr);
+        int r = recvfrom(g_voiceSock, (char *)rx, sizeof(rx), 0, (sockaddr *)&fr, &fl);
+        if (r <= 0) break;
+        voice_on_raw_packet(rx, r, fr.sin_addr);
+    }
+}
+
 static DWORD WINAPI voice_capture_thread(LPVOID) {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     WORD seq = 0;
@@ -560,6 +680,7 @@ static DWORD WINAPI voice_capture_thread(LPVOID) {
     int accumN = 0;
     bool wasTalking = false;
     DWORD lastAvatarTx = 0;
+    LONG txLogged = 0;
 
     while (!InterlockedCompareExchange(&g_voiceStop, 0, 0)) {
         IMMDeviceEnumerator *en = NULL;
@@ -568,13 +689,15 @@ static DWORD WINAPI voice_capture_thread(LPVOID) {
         IAudioCaptureClient *cc = NULL;
         HRESULT hr = CoCreateInstance(kCLSID_MMDevEnum, NULL, CLSCTX_ALL, kIID_MMDevEnum, (void **)&en);
         if (SUCCEEDED(hr) && en) {
-            hr = en->GetDefaultAudioEndpoint(eCapture, eCommunications, &dev);
-            if (FAILED(hr)) hr = en->GetDefaultAudioEndpoint(eCapture, eConsole, &dev);
+            hr = en->GetDefaultAudioEndpoint(eCapture, eConsole, &dev);
+            if (FAILED(hr)) hr = en->GetDefaultAudioEndpoint(eCapture, eCommunications, &dev);
         }
-        if (SUCCEEDED(hr) && dev) hr = dev->Activate(kIID_AudioClient, CLSCTX_ALL, NULL, (void **)&ac);
+        if (SUCCEEDED(hr) && dev) {
+            voice_log_device_name("capture", dev);
+            hr = dev->Activate(kIID_AudioClient, CLSCTX_ALL, NULL, (void **)&ac);
+        }
         if (SUCCEEDED(hr) && ac) {
             WAVEFORMATEX wfx; voice_fill_16k_fmt(&wfx);
-            // AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
             DWORD fl = 0x80000000u | 0x08000000u;
             hr = ac->Initialize(AUDCLNT_SHAREMODE_SHARED, fl, 400000, 0, &wfx, NULL);
             if (SUCCEEDED(hr)) hr = ac->GetService(kIID_CaptureCli, (void **)&cc);
@@ -585,22 +708,13 @@ static DWORD WINAPI voice_capture_thread(LPVOID) {
             Sleep(1500);
             continue;
         }
-        logf("VOICE capture started (16kHz IMA-ADPCM, key=VK_0x%X, B2c-142)", g_voiceVk);
+        logf("VOICE capture started (16kHz IMA-ADPCM, key=VK_0x%X, B2c-145)", g_voiceVk);
 
         while (!InterlockedCompareExchange(&g_voiceStop, 0, 0)) {
             DWORD now = GetTickCount();
-            if (g_hasLocalCustomAvatar && (lastAvatarTx == 0 || (now - lastAvatarTx) > 25000u)) {
+            if (g_hasLocalCustomAvatar && (lastAvatarTx == 0 || (now - lastAvatarTx) > 8000u)) {
                 voice_broadcast_my_avatar();
                 lastAvatarTx = now;
-            }
-            // Also drain LAN UDP voice socket packets
-            if (g_voiceSock != INVALID_SOCKET) {
-                for (int k = 0; k < 16; k++) {
-                    BYTE rx[256]; sockaddr_in fr; int fl = sizeof(fr);
-                    int r = recvfrom(g_voiceSock, (char *)rx, sizeof(rx), 0, (sockaddr *)&fr, &fl);
-                    if (r <= 0) break;
-                    voice_on_raw_packet(rx, r, fr.sin_addr);
-                }
             }
             UINT32 pktLen = 0;
             if (FAILED(cc->GetNextPacketSize(&pktLen))) break;
@@ -617,16 +731,26 @@ static DWORD WINAPI voice_capture_thread(LPVOID) {
                         bool muted = (InterlockedCompareExchange(&g_voiceMuted, 0, 0) != 0);
                         float rms = 0.0f, bands[8] = {0};
                         if (!muted) voice_analyze_frame(accum, &rms, bands);
-                        bool talking = !muted && (wasTalking ? (rms > 0.00975f) : (rms > 0.015f));
+                        bool talking = !muted && (wasTalking ? (rms > 0.0035f) : (rms > 0.0065f));
                         wasTalking = talking;
+                        float normAmp = sqrtf(rms * 18.0f);
+                        if (normAmp > 1.0f) normAmp = 1.0f;
+                        if (talking && normAmp < 0.28f) normAmp = 0.28f;
                         voice_cs_ensure();
                         EnterCriticalSection(&g_voiceCS);
                         g_spk[0].talking = talking;
-                        g_spk[0].rawAmp = talking ? ((rms * 6.0f > 1.0f) ? 1.0f : rms * 6.0f) : 0.0f;
+                        g_spk[0].rawAmp = talking ? normAmp : 0.0f;
                         for (int b = 0; b < 8; b++) g_spk[0].rawBands[b] = talking ? bands[b] : 0.0f;
                         if (talking) g_spk[0].lastFrameTick = GetTickCount();
                         LeaveCriticalSection(&g_voiceCS);
                         if (talking) {
+                            short boosted[320];
+                            for (int n = 0; n < 320; n++) {
+                                float x = ((float)accum[n] / 32768.0f) * 2.0f;
+                                float y = x / (1.0f + 0.25f * fabsf(x));
+                                if (y > 1.0f) y = 1.0f; if (y < -1.0f) y = -1.0f;
+                                boosted[n] = (short)(y * 32767.0f);
+                            }
                             VoiceAudioPkt p;
                             p.magic = 0x494F5658;
                             p.type = 1;
@@ -634,8 +758,12 @@ static DWORD WINAPI voice_capture_thread(LPVOID) {
                             p.seq = seq++;
                             p.senderXuid = g_myXuid;
                             p.flags = 1;
-                            ima_encode_320(accum, p.adpcmData, &p.adpcmPred, &p.adpcmIdx);
+                            ima_encode_320(boosted, p.adpcmData, &p.adpcmPred, &p.adpcmIdx);
                             voice_broadcast_packet(&p, (int)sizeof(p), XLP_CHAN_VOICE);
+                            if (txLogged < 3) {
+                                txLogged++;
+                                logf("VOICE TX audio seq=%u rms=%.4f (B2c-145)", (unsigned)p.seq, rms);
+                            }
                         }
                     }
                 }
@@ -660,10 +788,13 @@ static DWORD WINAPI voice_render_thread(LPVOID) {
         UINT32 bufFrames = 0;
         HRESULT hr = CoCreateInstance(kCLSID_MMDevEnum, NULL, CLSCTX_ALL, kIID_MMDevEnum, (void **)&en);
         if (SUCCEEDED(hr) && en) {
-            hr = en->GetDefaultAudioEndpoint(eRender, eCommunications, &dev);
-            if (FAILED(hr)) hr = en->GetDefaultAudioEndpoint(eRender, eConsole, &dev);
+            hr = en->GetDefaultAudioEndpoint(eRender, eConsole, &dev);
+            if (FAILED(hr)) hr = en->GetDefaultAudioEndpoint(eRender, eCommunications, &dev);
         }
-        if (SUCCEEDED(hr) && dev) hr = dev->Activate(kIID_AudioClient, CLSCTX_ALL, NULL, (void **)&ac);
+        if (SUCCEEDED(hr) && dev) {
+            voice_log_device_name("render", dev);
+            hr = dev->Activate(kIID_AudioClient, CLSCTX_ALL, NULL, (void **)&ac);
+        }
         if (SUCCEEDED(hr) && ac) {
             WAVEFORMATEX wfx; voice_fill_16k_fmt(&wfx);
             DWORD fl = 0x80000000u | 0x08000000u;
@@ -674,10 +805,14 @@ static DWORD WINAPI voice_render_thread(LPVOID) {
         }
         if (FAILED(hr) || !rc || bufFrames < 320) {
             if (rc) rc->Release(); if (ac) ac->Release(); if (dev) dev->Release(); if (en) en->Release();
-            Sleep(1500);
+            for (int w = 0; w < 30 && !InterlockedCompareExchange(&g_voiceStop, 0, 0); w++) {
+                voice_drain_udp_sock();
+                Sleep(50);
+            }
             continue;
         }
         while (!InterlockedCompareExchange(&g_voiceStop, 0, 0)) {
+            voice_drain_udp_sock();
             UINT32 pad = 0;
             if (FAILED(ac->GetCurrentPadding(&pad))) break;
             if ((bufFrames - pad) < 320) { Sleep(5); continue; }
@@ -698,20 +833,29 @@ static DWORD WINAPI voice_render_thread(LPVOID) {
                 int slot = g_jit[j].playSeq % 10;
                 short frame[320];
                 bool got = false;
-                if (g_jit[j].buffered >= 2 || g_jit[j].present[slot]) {
-                    if (g_jit[j].present[slot]) {
-                        memcpy(frame, g_jit[j].frames[slot], sizeof(frame));
-                        g_jit[j].present[slot] = false;
-                        memcpy(g_jit[j].lastFrame, frame, sizeof(frame));
-                        if (g_jit[j].buffered > 0) g_jit[j].buffered--;
-                        g_jit[j].playSeq++;
-                        got = true;
-                    } else if ((now - g_jit[j].lastRxTick) < 80u) {
-                        for (int n = 0; n < 320; n++) frame[n] = (short)(g_jit[j].lastFrame[n] * 0.65f);
-                        memcpy(g_jit[j].lastFrame, frame, sizeof(frame));
-                        g_jit[j].playSeq++;
-                        got = true;
+                if (!g_jit[j].present[slot] && g_jit[j].buffered > 0) {
+                    // Advance past a single dropped packet so audio never stalls
+                    for (int sk = 1; sk <= 4; sk++) {
+                        int cand = (g_jit[j].playSeq + sk) % 10;
+                        if (g_jit[j].present[cand]) {
+                            g_jit[j].playSeq = (WORD)(g_jit[j].playSeq + sk);
+                            slot = cand;
+                            break;
+                        }
                     }
+                }
+                if (g_jit[j].present[slot]) {
+                    memcpy(frame, g_jit[j].frames[slot], sizeof(frame));
+                    g_jit[j].present[slot] = false;
+                    memcpy(g_jit[j].lastFrame, frame, sizeof(frame));
+                    if (g_jit[j].buffered > 0) g_jit[j].buffered--;
+                    g_jit[j].playSeq++;
+                    got = true;
+                } else if ((now - g_jit[j].lastRxTick) < 80u) {
+                    for (int n = 0; n < 320; n++) frame[n] = (short)(g_jit[j].lastFrame[n] * 0.65f);
+                    memcpy(g_jit[j].lastFrame, frame, sizeof(frame));
+                    g_jit[j].playSeq++;
+                    got = true;
                 }
                 int si = voice_find_or_alloc_spk(g_jit[j].xuid);
                 if (got) {
@@ -719,21 +863,25 @@ static DWORD WINAPI voice_render_thread(LPVOID) {
                     float rms = 0.0f, bands[8] = {0};
                     voice_analyze_frame(frame, &rms, bands);
                     if (si >= 1) {
-                        g_spk[si].talking = (rms > 0.008f);
-                        g_spk[si].rawAmp = g_spk[si].talking ? ((rms * 6.0f > 1.0f) ? 1.0f : rms * 6.0f) : 0.0f;
-                        for (int b = 0; b < 8; b++) g_spk[si].rawBands[b] = g_spk[si].talking ? bands[b] : 0.0f;
-                        if (g_spk[si].talking) g_spk[si].lastFrameTick = now;
+                        bool spkTalk = (rms > 0.004f);
+                        float normAmp = sqrtf(rms * 18.0f);
+                        if (normAmp > 1.0f) normAmp = 1.0f;
+                        if (spkTalk && normAmp < 0.28f) normAmp = 0.28f;
+                        g_spk[si].talking = spkTalk;
+                        g_spk[si].rawAmp = spkTalk ? normAmp : 0.0f;
+                        for (int b = 0; b < 8; b++) g_spk[si].rawBands[b] = spkTalk ? bands[b] : 0.0f;
+                        if (spkTalk) g_spk[si].lastFrameTick = now;
                     }
-                    for (int n = 0; n < 320; n++) mix[n] += ((float)frame[n] / 32768.0f) * g_voiceVolume;
+                    for (int n = 0; n < 320; n++) mix[n] += ((float)frame[n] / 32768.0f) * g_voiceVolume * 1.4f;
                 } else if (si >= 1 && (now - g_spk[si].lastFrameTick) > 60u) {
                     g_spk[si].talking = false;
                 }
             }
             LeaveCriticalSection(&g_voiceCS);
 
-            if (anyAudio) {
-                BYTE *outPtr = NULL;
-                if (SUCCEEDED(rc->GetBuffer(320, &outPtr)) && outPtr) {
+            BYTE *outPtr = NULL;
+            if (SUCCEEDED(rc->GetBuffer(320, &outPtr)) && outPtr) {
+                if (anyAudio) {
                     short *dst = (short *)outPtr;
                     for (int n = 0; n < 320; n++) {
                         float x = mix[n];
@@ -742,9 +890,9 @@ static DWORD WINAPI voice_render_thread(LPVOID) {
                         dst[n] = (short)(y * 32767.0f);
                     }
                     rc->ReleaseBuffer(320, 0);
+                } else {
+                    rc->ReleaseBuffer(320, AUDCLNT_BUFFERFLAGS_SILENT);
                 }
-            } else {
-                Sleep(10);
             }
         }
         ac->Stop();
@@ -854,19 +1002,19 @@ static void voice_hud_pretranslate_msg(const MSG *msg) {
 static void voice_hud_ensure_tex(int idx) {
     if (!g_d3dDev) return;
     if (!g_spk[idx].texDirty && g_spk[idx].tex) return;
-    BYTE bgra[64 * 64 * 4];
+    BYTE bgra[128 * 128 * 4];
     if (g_spk[idx].hasCustom) memcpy(bgra, g_spk[idx].customBgra, sizeof(bgra));
     else voice_gen_crest(g_spk[idx].presetIdx, bgra);
 
     if (!g_spk[idx].tex) {
-        if (FAILED(g_d3dDev->CreateTexture(64, 64, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &g_spk[idx].tex, NULL))) {
+        if (FAILED(g_d3dDev->CreateTexture(128, 128, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &g_spk[idx].tex, NULL))) {
             return;
         }
     }
     D3DLOCKED_RECT lr;
     if (SUCCEEDED(g_spk[idx].tex->LockRect(0, &lr, NULL, 0))) {
-        for (int y = 0; y < 64; y++) {
-            memcpy((BYTE *)lr.pBits + y * lr.Pitch, bgra + y * 64 * 4, 64 * 4);
+        for (int y = 0; y < 128; y++) {
+            memcpy((BYTE *)lr.pBits + y * lr.Pitch, bgra + y * 128 * 4, 128 * 4);
         }
         g_spk[idx].tex->UnlockRect(0);
     }
@@ -1050,13 +1198,13 @@ static void voice_hud_render() {
 
     const float kPi = 3.14159265358979f;
     const float kR = 26.0f;           // 52px avatar diameter
-    const float kCy = 24.0f + kR;     // 24px inset from top
+    const float kCy = 34.0f + kR;     // 34px inset from top (room for 26px spikes)
     const int kSegs = 80;
 
     for (int pos = 0; pos < visCount; pos++) {
         int si = visIdx[pos];
         VoiceSpeakerHud &s = g_spk[si];
-        float targetCx = (W - 24.0f - kR) - (float)pos * 94.0f; // right-to-left, 94px pitch
+        float targetCx = (W - 34.0f - kR) - (float)pos * 112.0f; // right-to-left, 112px pitch
         if (s.smoothX <= 1.0f || fabsf(s.smoothX - targetCx) > 250.0f) s.smoothX = targetCx;
         else s.smoothX += (targetCx - s.smoothX) * (1.0f - expf(-dt * 14.0f));
         float cx = s.smoothX;
@@ -1116,9 +1264,11 @@ static void voice_hud_render() {
                 int b0 = (int)bf; if (b0 > 6) b0 = 6;
                 float frac = bf - (float)b0;
                 float bandVal = s.envBands[b0] * (1.0f - frac) + s.envBands[b0 + 1] * frac;
-                float lobe = 0.5f + 0.5f * cosf((float)kk * (2.0f * kPi * 16.0f / (float)kSegs) + g_hudPhase * ((si & 1) ? -1.0f : 1.0f));
-                float sharp = lobe * lobe * lobe;
-                float spikeLen = bandVal * (0.35f + 0.65f * sharp) * s.envAmp * 15.0f;
+                float freqMod = 0.35f + 0.65f * bandVal;
+                float wave1 = 0.5f + 0.5f * cosf((float)kk * (2.0f * kPi * 14.0f / (float)kSegs) + g_hudPhase * ((si & 1) ? -1.15f : 1.15f));
+                float wave2 = 0.5f + 0.5f * sinf((float)kk * (2.0f * kPi * 9.0f / (float)kSegs) - g_hudPhase * 0.7f + (float)si * 1.7f);
+                float sharp = powf(wave1 * 0.72f + wave2 * 0.28f, 2.2f);
+                float spikeLen = (3.0f + 23.0f * sharp) * freqMod * s.envAmp;
                 float rIn = 26.8f;
                 float rOut = 27.4f + spikeLen;
                 spikes[k * 2 + 0]  = { cx + ct * rIn,  kCy + st * rIn,  0.0f, 1.0f, colWhite, 0, 0 };
@@ -1144,7 +1294,7 @@ static void voice_hud_render() {
             g_d3dDev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
             g_d3dDev->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
             float tx = W - 24.0f - (float)kToastW;
-            float ty = 96.0f + (1.0f - toastAlpha) * 6.0f;
+            float ty = 114.0f + (1.0f - toastAlpha) * 6.0f;
             DWORD ta = (DWORD)(toastAlpha * 255.0f);
             if (ta > 255) ta = 255;
             DWORD tcol = (ta << 24) | 0x00FFFFFFu;
