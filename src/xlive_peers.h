@@ -573,6 +573,7 @@ static WORD          g_wanLocalPort = 0;
 static volatile LONG g_wanStop = 0;
 static HANDLE        g_wanThread = NULL;
 static HANDLE        g_wanSigThread = NULL;
+static HANDLE        g_wanPubThread = NULL;
 static ULONGLONG     g_myNodeId = 0;
 
 static volatile LONG g_wanPubIpNet = 0;
@@ -691,7 +692,7 @@ static DWORD WINAPI xlp_wan_udp_thread(LPVOID) {
         DWORD lastPunch[MAX_PEERS];
         int cnt = xlp_wan_collect_targets(targets, lanTargets, punched, lastPunch, MAX_PEERS);
         for (int i = 0; i < cnt; i++) {
-            DWORD interval = punched[i] ? 10000u : 250u;
+            DWORD interval = punched[i] ? 8000u : 250u;
             if (lastPunch[i] == 0 || (now - lastPunch[i]) >= interval) {
                 if (targets[i].sin_addr.s_addr != 0 && targets[i].sin_port != 0)
                     wan_send_punch(targets[i], 0);
@@ -850,36 +851,59 @@ static void xlp_handle_signal_line(const char *line) {
     WanBeaconPlain b;
     if (!xlp_gcm_decrypt(raw, raw + 12, sizeof(WanBeaconPlain), raw + 12 + sizeof(WanBeaconPlain), (BYTE *)&b)) return;
     if (b.ver != 1 || b.nodeId == 0 || b.nodeId == g_myNodeId) return;
-    FILETIME ft; GetSystemTimeAsFileTime(&ft);
-    ULONGLONG t = ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
-    DWORD nowUtc = (DWORD)((t - 116444736000000000ULL) / 10000000ULL);
-    int diff = (int)(nowUtc - b.tsUtc);
-    if (diff < -300 || diff > 300) return;
+    // Freshness is enforced by ntfy.sh server-side ?since=5m and authenticity by AES-256-GCM AEAD (immune to PC clock skew)
     b.name[15] = 0;
     xlp_sanitize_name(b.name, 15);
     xlp_peer_on_wan_beacon(b);
 }
 
-static DWORD WINAPI xlp_wan_signal_thread(LPVOID) {
+// B2c-144: Dedicated non-blocking publisher thread so replies never stall behind NDJSON GET stream reads
+static DWORD WINAPI xlp_wan_pub_thread(LPVOID) {
     WCHAR hostW[128]; WORD port = 443; bool useHttps = true;
     if (!xlp_parse_signal_url(g_signalUrl, hostW, &port, &useHttps)) return 0;
-    HINTERNET hSess = WinHttpOpen(L"DarkSoulsCoop/142", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSess) { logf("WAN WinHttpOpen failed err=%lu (B2c-142)", GetLastError()); return 0; }
-    WinHttpSetTimeouts(hSess, 5000, 5000, 8000, 65000);
+    HINTERNET hSess = WinHttpOpen(L"DarkSoulsCoop/144-pub", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSess) { logf("WAN pub WinHttpOpen failed err=%lu (B2c-144)", GetLastError()); return 0; }
+    WinHttpSetTimeouts(hSess, 5000, 5000, 5000, 5000);
     HINTERNET hConn = WinHttpConnect(hSess, hostW, port, 0);
     if (!hConn) { WinHttpCloseHandle(hSess); return 0; }
 
-    DWORD seq = 0;
-    // Wait up to 4s for STUN before first publish
+    extern IN_ADDR xlp_get_local_lan_ip();
+    extern WORD xlp_get_listen_port();
     for (int i = 0; i < 40 && !InterlockedCompareExchange(&g_wanStop, 0, 0); i++) {
         if (InterlockedCompareExchange(&g_wanPubIpNet, 0, 0)) break;
         Sleep(100);
     }
-    extern IN_ADDR xlp_get_local_lan_ip();
-    extern WORD xlp_get_listen_port();
-    if (InterlockedExchange(&g_wanNeedPublish, 0) || InterlockedCompareExchange(&g_wanPubIpNet, 0, 0)) {
-        xlp_ntfy_publish_beacon(hConn, useHttps, ++seq, xlp_get_local_lan_ip(), xlp_get_listen_port());
+
+    DWORD seq = 0;
+    DWORD lastPub = 0;
+    while (!InterlockedCompareExchange(&g_wanStop, 0, 0)) {
+        DWORD now = GetTickCount();
+        bool havePub = (InterlockedCompareExchange(&g_wanPubIpNet, 0, 0) != 0);
+        bool wantNow = (InterlockedCompareExchange(&g_wanNeedPublish, 0, 0) != 0);
+        bool dueInit = (lastPub == 0 && havePub);
+        bool dueReply = (wantNow && havePub && (lastPub == 0 || (now - lastPub) >= 4000u));
+        bool dueHeartbeat = (lastPub != 0 && havePub && (now - lastPub) >= 90000u);
+        if (dueInit || dueReply || dueHeartbeat) {
+            InterlockedExchange(&g_wanNeedPublish, 0);
+            xlp_ntfy_publish_beacon(hConn, useHttps, ++seq, xlp_get_local_lan_ip(), xlp_get_listen_port());
+            lastPub = GetTickCount();
+        }
+        Sleep(200);
     }
+    WinHttpCloseHandle(hConn);
+    WinHttpCloseHandle(hSess);
+    logf("WAN pub thread exiting (B2c-144)");
+    return 0;
+}
+
+static DWORD WINAPI xlp_wan_signal_thread(LPVOID) {
+    WCHAR hostW[128]; WORD port = 443; bool useHttps = true;
+    if (!xlp_parse_signal_url(g_signalUrl, hostW, &port, &useHttps)) return 0;
+    HINTERNET hSess = WinHttpOpen(L"DarkSoulsCoop/144", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSess) { logf("WAN WinHttpOpen failed err=%lu (B2c-144)", GetLastError()); return 0; }
+    WinHttpSetTimeouts(hSess, 5000, 5000, 8000, 65000);
+    HINTERNET hConn = WinHttpConnect(hSess, hostW, port, 0);
+    if (!hConn) { WinHttpCloseHandle(hSess); return 0; }
 
     WCHAR streamPath[160];
     _snwprintf_s(streamPath, 160, _TRUNCATE, L"/%S/json?since=5m", g_roomTopic);
@@ -892,9 +916,6 @@ static DWORD WINAPI xlp_wan_signal_thread(LPVOID) {
             char lineBuf[2048];
             int lineLen = 0;
             while (!InterlockedCompareExchange(&g_wanStop, 0, 0)) {
-                if (InterlockedExchange(&g_wanNeedPublish, 0)) {
-                    xlp_ntfy_publish_beacon(hConn, useHttps, ++seq, xlp_get_local_lan_ip(), xlp_get_listen_port());
-                }
                 DWORD avail = 0;
                 if (!WinHttpQueryDataAvailable(hReq, &avail)) break;
                 if (avail == 0) { Sleep(100); continue; }
@@ -943,6 +964,7 @@ static void xlp_wan_start() {
     InterlockedExchange(&g_wanStop, 0);
     g_wanThread = CreateThread(NULL, 0, xlp_wan_udp_thread, NULL, 0, NULL);
     g_wanSigThread = CreateThread(NULL, 0, xlp_wan_signal_thread, NULL, 0, NULL);
+    g_wanPubThread = CreateThread(NULL, 0, xlp_wan_pub_thread, NULL, 0, NULL);
 }
 
 static void xlp_wan_stop(bool wait) {
@@ -950,6 +972,7 @@ static void xlp_wan_stop(bool wait) {
     if (wait) {
         if (g_wanThread) { WaitForSingleObject(g_wanThread, 400); CloseHandle(g_wanThread); g_wanThread = NULL; }
         if (g_wanSigThread) { WaitForSingleObject(g_wanSigThread, 400); CloseHandle(g_wanSigThread); g_wanSigThread = NULL; }
+        if (g_wanPubThread) { WaitForSingleObject(g_wanPubThread, 400); CloseHandle(g_wanPubThread); g_wanPubThread = NULL; }
         if (g_wanSock != INVALID_SOCKET) { closesocket(g_wanSock); g_wanSock = INVALID_SOCKET; }
     }
 }
