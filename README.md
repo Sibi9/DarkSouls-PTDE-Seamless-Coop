@@ -1,4 +1,4 @@
-# Dark Souls: Prepare to Die Edition — Seamless Co-op (`B2c-143`)
+# Dark Souls: Prepare to Die Edition — Seamless Co-op (`B2c-144`)
 
 مشروع تعاوني مفتوح المصدر ومجاني بالكامل للعبة **Dark Souls: Prepare to Die Edition** (`DATA.exe` 1.0.2.0) عبر بديل مخصص لمكتبة `xlive.dll`، يتيح اللعب حتى **4 لاعبين** على الشبكة المحلية أو عبر الإنترنت **دون أي خوادم مدفوعة أو اشتراكات**.
 
@@ -12,7 +12,7 @@ A 100% free, zero-server-cost, open-source seamless co-op `xlive.dll` replacemen
 
 - **التحميل المباشر:** https://github.com/Sibi9/DarkSouls-PTDE-Seamless-Coop/releases/latest
 - **لا يحتاج أي متطلبات إضافية:** `xlive.dll` مبني بـ `/MT` (ساكن)، و`DarkSoulsCoop.exe` يعتمد على `.NET Framework 4.x` المدمج في Windows.
-- فك ضغط `DarkSouls-PTDE-Seamless-Coop-B2c143.zip` بجانب `DARKSOULS.exe` وشغّل `DarkSoulsCoop.exe`.
+- فك ضغط `DarkSouls-PTDE-Seamless-Coop-B2c144.zip` بجانب `DARKSOULS.exe` وشغّل `DarkSoulsCoop.exe`.
 
 ---
 
@@ -42,7 +42,7 @@ A 100% free, zero-server-cost, open-source seamless co-op `xlive.dll` replacemen
 - `src/xlivedefs.h`, `src/xlive.def` — تعريفات وتصديرات `xlive.dll` (`182` تصديراً).
 - `launcher/DarkSoulsCoopLauncher.cs`, `launcher/build_launcher.bat` — المشغّل العربي بواجهة WPF.
 - `config/xlivelite_auto.ini`, `config/xlive_auto.ini` — ملفات الإعداد الافتراضية.
-- `scripts/build.bat`, `scripts/verify143.py` — سكربتات البناء والتحقق الآلي من البايتات مقابل `DATA.exe`.
+- `scripts/build.bat`, `scripts/verify144.py` — سكربتات البناء والتحقق الآلي من البايتات مقابل `DATA.exe`.
 
 ---
 
